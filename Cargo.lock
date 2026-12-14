@@ -739,7 +739,7 @@ dependencies = [
 
 [[package]]
 name = "ghidra-cli"
-version = "0.2.2"
+version = "0.2.3"
 dependencies = [
  "anyhow",
  "assert_cmd",
@@ -778,6 +778,7 @@ dependencies = [
  "uuid",
  "walkdir",
  "which",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

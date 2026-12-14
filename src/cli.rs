@@ -1,6 +1,11 @@
 use clap::{ArgAction, Args, Parser, Subcommand};
 use serde::{Deserialize, Serialize};
 
+fn parse_format(value: &str) -> Result<String, String> {
+    crate::format::OutputFormat::from_str(value).map_err(|e| e.to_string())?;
+    Ok(value.to_owned())
+}
+
 #[derive(Parser)]
 #[command(name = "ghidra")]
 #[command(version, about = "Rust CLI for Ghidra reverse engineering", long_about = None)]
@@ -229,6 +234,7 @@ pub enum Commands {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct QueryArgs {
     /// Data type to query (functions, strings, imports, etc.)
+    #[arg(value_parser = ["functions", "strings", "imports", "exports", "memory"])]
     pub data_type: String,
 
     /// Target program
@@ -251,6 +257,7 @@ pub struct QueryArgs {
 
     /// Output format
     #[arg(long, short = 'o')]
+    #[arg(value_parser = parse_format)]
     pub format: Option<String>,
 
     /// Maximum number of results (0 = unlimited; default 1000)
@@ -319,7 +326,8 @@ pub struct ProgramTargetArgs {
 
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct ExportArgs {
-    /// Export format (xml, json, asm, c)
+    /// Export format. Non-JSON exports require -o FILE.
+    #[arg(value_parser = ["json", "xml", "asm", "ascii", "c", "cpp", "bin", "binary", "gzf", "hex", "html"], ignore_case = true)]
     pub format: String,
     #[arg(long)]
     pub program: Option<String>,
@@ -380,7 +388,11 @@ pub struct FunctionListArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct FunctionGetArgs {
     /// Function target (name/address/FUN_...)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -421,7 +433,11 @@ pub struct CreateFunctionArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct FunctionDecompileArgs {
     /// Function target (name/address/FUN_...)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -452,7 +468,11 @@ impl FunctionDecompileArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct SetSignatureArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -478,7 +498,11 @@ impl SetSignatureArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct SetReturnTypeArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -504,7 +528,11 @@ impl SetReturnTypeArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct SetCallingConventionArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -530,7 +558,11 @@ impl SetCallingConventionArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct SetVarTypeArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -655,7 +687,11 @@ pub enum XRefCommands {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct XRefArgs {
     /// XRef target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// XRef target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -1012,7 +1048,11 @@ pub struct FindFunctionArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct FindCallsArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -1047,7 +1087,11 @@ pub enum GraphCommands {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct GraphFunctionArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -1070,7 +1114,7 @@ impl GraphFunctionArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct GraphExportArgs {
     /// Export format (e.g., dot, json)
-    #[arg(id = "export_format")]
+    #[arg(id = "export_format", value_parser = ["json", "dot"])]
     pub format: String,
     #[command(flatten)]
     pub options: QueryOptions,
@@ -1079,7 +1123,11 @@ pub struct GraphExportArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct DecompileArgs {
     /// Function target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Function target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -1110,7 +1158,11 @@ impl DecompileArgs {
 #[derive(Args, Clone, Serialize, Deserialize, Debug)]
 pub struct DisasmArgs {
     /// Disassembly target (name | 0xaddr | FUN_<hex>)
-    #[arg(value_name = "TARGET", required_unless_present = "target")]
+    #[arg(
+        value_name = "TARGET",
+        required_unless_present = "target",
+        conflicts_with = "target"
+    )]
     pub positional_target: Option<String>,
     /// Disassembly target (name | 0xaddr | FUN_<hex>)
     #[arg(long = "target", value_name = "TARGET")]
@@ -1144,6 +1196,7 @@ pub struct DiffProgramsArgs {
     pub program1: String,
     pub program2: String,
     #[arg(long)]
+    #[arg(value_parser = parse_format)]
     pub format: Option<String>,
     #[arg(long)]
     pub project: Option<String>,
@@ -1156,6 +1209,7 @@ pub struct DiffFunctionsArgs {
     /// Second function (name or address)
     pub func2: String,
     #[arg(long)]
+    #[arg(value_parser = parse_format)]
     pub format: Option<String>,
     #[arg(long)]
     pub project: Option<String>,
@@ -1311,7 +1365,7 @@ pub struct ImportArgs {
     /// Import only — skip auto-analysis (the program is still persisted)
     #[arg(long, default_value = "false")]
     pub no_analyze: bool,
-    /// Return immediately, let bridge continue import in background
+    /// Legacy compatibility flag. Import still waits for completion.
     #[arg(long, default_value = "false")]
     pub detach: bool,
 }
@@ -1322,7 +1376,7 @@ pub struct AnalyzeArgs {
     pub program: Option<String>,
     #[arg(long)]
     pub project: Option<String>,
-    /// Return immediately, let bridge continue analysis in background
+    /// Legacy compatibility flag. Analysis still waits for completion.
     #[arg(long, default_value = "false")]
     pub detach: bool,
 }
@@ -1346,6 +1400,7 @@ pub struct QueryOptions {
     pub fields: Option<String>,
 
     #[arg(long, short = 'o')]
+    #[arg(value_parser = parse_format)]
     pub format: Option<String>,
 
     /// Maximum number of results (0 = unlimited; default 1000)

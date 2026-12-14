@@ -23,7 +23,17 @@ import ghidra.program.model.pcode.HighFunction;
 import ghidra.program.model.pcode.HighSymbol;
 import ghidra.program.model.pcode.LocalSymbolMap;
 import ghidra.program.model.pcode.HighFunctionDBUtil;
-import ghidra.app.util.importer.AutoImporter;
+import ghidra.app.util.importer.ProgramLoader;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManagerListener;
+import org.apache.logging.log4j.LogManager;
+import org.apache.logging.log4j.Level;
+import org.apache.logging.log4j.core.Logger;
+import org.apache.logging.log4j.core.LogEvent;
+import org.apache.logging.log4j.core.appender.AbstractAppender;
+import org.apache.logging.log4j.core.config.Property;
+import ghidra.app.util.exporter.Exporter;
+import ghidra.app.util.opinion.LoadResults;
+import ghidra.app.plugin.core.analysis.AutoAnalysisManager;
 import ghidra.app.util.importer.MessageLog;
 import ghidra.framework.model.DomainFile;
 import ghidra.framework.model.DomainFolder;
@@ -345,6 +355,10 @@ public class GhidraCliBridge extends GhidraScript {
 
     @Override
     public void run() throws Exception {
+        // GhidraScript starts a transaction on the headless program. Its ID
+        // cannot follow currentProgram across switches or remain open at save.
+        end(true);
+        Program initialProgram = currentProgram;
         startTime = System.currentTimeMillis();
         // Get port file path from script arguments
         String[] scriptArgs = getScriptArgs();
@@ -473,6 +487,12 @@ public class GhidraCliBridge extends GhidraScript {
             // Leave port/pid files for the Rust CLI to clean up. Deleting them
             // here races the JVM's project close and lock release.
             closeServerSocket();
+            try {
+                saveCurrentProgram(TaskMonitor.DUMMY);
+            } finally {
+                releaseBridgeProgram();
+                currentProgram = initialProgram;
+            }
         }
     }
 
@@ -742,14 +762,14 @@ public class GhidraCliBridge extends GhidraScript {
         try {
             if (job.expectProgram != null && !job.expectProgram.isEmpty()
                     && (currentProgram == null
-                        || !job.expectProgram.equals(currentProgram.getName()))) {
+                        || !job.expectProgram.equals(currentProgram.getDomainFile().getName()))) {
                 JsonObject mismatch = errorResult(
                     "Program mismatch: the request expects '" + job.expectProgram
                     + "' but the bridge's current program is "
-                    + (currentProgram == null ? "none" : "'" + currentProgram.getName() + "'")
+                    + (currentProgram == null ? "none" : "'" + currentProgram.getDomainFile().getName() + "'")
                     + " (another client switched programs)", "program_mismatch");
                 mismatch.addProperty("current_program",
-                    currentProgram == null ? null : currentProgram.getName());
+                    currentProgram == null ? null : currentProgram.getDomainFile().getName());
                 result = new HandleResult(errorResponse(mismatch), false);
             } else {
                 result = executeProgramRequest(record.command, job.args);
@@ -1901,7 +1921,7 @@ public class GhidraCliBridge extends GhidraScript {
 
     private void refreshBridgeSnapshot() {
         Program program = currentProgram;
-        currentProgramNameSnapshot = program == null ? null : program.getName();
+        currentProgramNameSnapshot = program == null ? null : program.getDomainFile().getName();
 
         Project project = state == null ? null : state.getProject();
         projectNameSnapshot = project == null ? null : project.getName();
@@ -1923,7 +1943,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         JsonObject result = new JsonObject();
-        result.addProperty("name", currentProgram.getName());
+        result.addProperty("name", currentProgram.getDomainFile().getName());
         result.addProperty("executable_path", currentProgram.getExecutablePath());
         result.addProperty("executable_format", currentProgram.getExecutableFormat());
         String compiler = currentProgram.getCompiler();
@@ -2304,7 +2324,13 @@ public class GhidraCliBridge extends GhidraScript {
 
             if (results.decompileCompleted()) {
                 healthy = true;
+                if (results.getDecompiledFunction() == null) {
+                    return errorResult("No decompiled function: " + results.getErrorMessage());
+                }
                 String code = results.getDecompiledFunction().getC();
+                if (code == null || code.isBlank()) {
+                    return errorResult("Empty decompilation: " + results.getErrorMessage());
+                }
                 JsonObject result = new JsonObject();
                 result.addProperty("name", func.getName());
                 result.addProperty("address", func.getEntryPoint().toString());
@@ -2320,6 +2346,12 @@ public class GhidraCliBridge extends GhidraScript {
                     result.add("signature", JsonNull.INSTANCE);
                 }
                 result.addProperty("code", code);
+                String warning = results.getErrorMessage();
+                if (warning != null && !warning.isBlank()) {
+                    JsonArray diagnostics = new JsonArray();
+                    diagnostics.add(warning);
+                    result.add("diagnostics", diagnostics);
+                }
 
                 boolean withVars = getArgBool(args, "with_vars", false);
                 boolean withParams = getArgBool(args, "with_params", false);
@@ -2779,43 +2811,39 @@ public class GhidraCliBridge extends GhidraScript {
         try {
             TaskMonitor mon = jobMonitor();
             MessageLog log = new MessageLog();
-            Object consumer = project;
-
-            // Ghidra 12+ API: importByUsingBestGuess(File, Project, String, Object, MessageLog, TaskMonitor)
-            Object loadResults = AutoImporter.importByUsingBestGuess(
-                binaryFile, project, "/", consumer, log, mon
-            );
-
-            if (loadResults == null) {
-                return errorResult("Failed to import binary");
+            // Loaders can uniquify names (e.g. foo.0). Only the saved domain
+            // file identifies the program the client should open and analyze.
+            try (LoadResults<Program> loaded = ProgramLoader.builder().source(binaryFile)
+                    .project(project).projectFolderPath("/").name(programName)
+                    .log(log).monitor(mon).load()) {
+                loaded.save(mon);
+                DomainFile saved = loaded.getPrimary().getSavedDomainFile();
+                if (saved == null) return errorResult("Import did not save a program: " + log);
+                JsonObject result = new JsonObject();
+                result.addProperty("status", "success");
+                result.addProperty("program", saved.getName());
+                return result;
             }
-
-            // Save and release - loadResults is a LoadResults<Program>
-            // Use reflection to handle API differences across Ghidra versions
-            try {
-                java.lang.reflect.Method saveMethod = loadResults.getClass().getMethod("save", TaskMonitor.class);
-                // Actually it's per-loaded item; iterate
-                // LoadResults implements Iterable<Loaded<DomainObject>>
-                if (loadResults instanceof Iterable) {
-                    for (Object loaded : (Iterable<?>) loadResults) {
-                        java.lang.reflect.Method saveMeth = loaded.getClass().getMethod("save", TaskMonitor.class);
-                        saveMeth.invoke(loaded, mon);
-                    }
-                }
-                java.lang.reflect.Method releaseMethod = loadResults.getClass().getMethod("release", Object.class);
-                releaseMethod.invoke(loadResults, consumer);
-            } catch (Exception reflectEx) {
-                // Fallback: try direct cast for older APIs
-                printerr("Import save warning: " + reflectEx.getMessage());
-            }
-
-            JsonObject result = new JsonObject();
-            result.addProperty("status", "success");
-            result.addProperty("program", programName);
-            return result;
-
         } catch (Exception e) {
-            return errorResult("Import failed: " + e.getMessage());
+            return errorResult("Import failed: " + e);
+        }
+    }
+
+    // AutoAnalysisManager catches analyzer exceptions internally. Capture its
+    // error events only on this job's thread, without reading shared log files.
+    private static final class AnalysisErrors extends AbstractAppender {
+        final Thread owner = Thread.currentThread();
+        final JsonArray messages = new JsonArray();
+
+        AnalysisErrors() {
+            super("GhidraCliAnalysis", null, null, true, Property.EMPTY_ARRAY);
+        }
+
+        @Override public void append(LogEvent event) {
+            if (Thread.currentThread() == owner && event.getLevel().isMoreSpecificThan(Level.ERROR)
+                    && messages.size() < 16) {
+                messages.add(event.getMessage().getFormattedMessage());
+            }
         }
     }
 
@@ -2825,7 +2853,7 @@ public class GhidraCliBridge extends GhidraScript {
             if (currentProgram == null) {
                 return errorResult("No program loaded. Use 'open_program' or 'import' first.");
             }
-            programName = currentProgram.getName();
+            programName = currentProgram.getDomainFile().getName();
         }
 
         if (currentProgram == null) {
@@ -2833,7 +2861,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         // If requested program differs from current, switch to it
-        if (!currentProgram.getName().equals(programName)) {
+        if (!currentProgram.getDomainFile().getName().equals(programName)) {
             JsonObject switchArgs = new JsonObject();
             switchArgs.addProperty("program", programName);
             JsonObject switchResult = handleOpenProgram(switchArgs);
@@ -2845,27 +2873,46 @@ public class GhidraCliBridge extends GhidraScript {
         try {
             TaskMonitor mon = jobMonitor();
 
-            // Use GhidraScript's built-in analyzeAll which works across Ghidra versions
-            analyzeAll(currentProgram);
-
-            // Save the analyzed program. The bridge opens the program in
-            // `-process` mode against a project created by a clean one-shot
-            // import, so the program is writable and this save is durable.
+            AutoAnalysisManager manager = AutoAnalysisManager.getAnalysisManager(currentProgram);
+            JsonArray diagnostics = new JsonArray();
+            AutoAnalysisManagerListener listener = (mgr, cancelled) -> {
+                String text = mgr.getMessageLog().toString().trim();
+                if (!text.isEmpty()) diagnostics.add(text);
+                if (cancelled) mon.cancel();
+            };
+            AnalysisErrors errors = new AnalysisErrors();
+            Logger logger = (Logger) LogManager.getRootLogger();
+            int tx = currentProgram.startTransaction("CLI auto-analysis");
+            boolean commit = false;
             try {
-                currentProgram.save("Analysis complete", mon);
-            } catch (Exception saveErr) {
-                // Best effort - durable persistence also happens on clean shutdown.
+                errors.start();
+                logger.addAppender(errors);
+                manager.addListener(listener);
+                analyzeAll(currentProgram);
+                mon.checkCancelled();
+                commit = true;
+            } finally {
+                manager.removeListener(listener);
+                logger.removeAppender(errors);
+                errors.stop();
+                currentProgram.endTransaction(tx, commit);
             }
+            saveCurrentProgram(mon);
 
             FunctionManager fm = currentProgram.getFunctionManager();
             JsonObject result = new JsonObject();
-            result.addProperty("status", "success");
+            result.addProperty("status", errors.messages.size() == 0 ? "success" : "partial");
+            if (errors.messages.size() > 0) {
+                result.addProperty("message", "Ghidra reported analysis errors: " + errors.messages);
+                diagnostics.addAll(errors.messages);
+            }
+            if (diagnostics.size() > 0) result.add("diagnostics", diagnostics);
             result.addProperty("program", programName);
             result.addProperty("function_count", fm.getFunctionCount());
             return result;
 
         } catch (Exception e) {
-            return errorResult("Analysis failed: " + e.getMessage());
+            return errorResult("Analysis failed: " + e);
         }
     }
 
@@ -2882,7 +2929,7 @@ public class GhidraCliBridge extends GhidraScript {
 
             for (DomainFile domainFile : rootFolder.getFiles()) {
                 boolean isCurrent = (currentProgram != null &&
-                    domainFile.getName().equals(currentProgram.getName()));
+                    domainFile.getName().equals(currentProgram.getDomainFile().getName()));
 
                 JsonObject prog = new JsonObject();
                 prog.addProperty("name", domainFile.getName());
@@ -2930,7 +2977,7 @@ public class GhidraCliBridge extends GhidraScript {
             result.addProperty("count", programs.size());
             result.addProperty("has_current_program", currentProgram != null);
             if (currentProgram != null) {
-                result.addProperty("current_program_name", currentProgram.getName());
+                result.addProperty("current_program_name", currentProgram.getDomainFile().getName());
             }
             return result;
 
@@ -2946,7 +2993,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         // Already the current program? No-op.
-        if (currentProgram != null && currentProgram.getName().equals(programName)) {
+        if (currentProgram != null && currentProgram.getDomainFile().getName().equals(programName)) {
             JsonObject result = new JsonObject();
             result.addProperty("status", "success");
             result.addProperty("program", programName);
@@ -2988,32 +3035,20 @@ public class GhidraCliBridge extends GhidraScript {
                     ". Available: " + available.toString());
             }
 
-            Object consumer = project;
             TaskMonitor mon = jobMonitor();
-
-            // Release current program if one is open
-            if (currentProgram != null) {
-                try {
-                    currentProgram.save("Auto-save before switch", mon);
-                } catch (Exception e) {
-                    // Best effort save
-                }
-                try {
-                    currentProgram.release(consumer);
-                } catch (Exception e) {
-                    // Best effort release
-                }
+            saveCurrentProgram(mon);
+            DomainObject next = domainFile.getDomainObject(this, true, false, mon);
+            if (!(next instanceof Program)) {
+                next.release(this);
+                return errorResult("Not a program: " + programName);
             }
-
-            // Open the requested program
-            DomainObject domObj = domainFile.getDomainObject(consumer, true, false, mon);
-            if (domObj instanceof ghidra.program.model.listing.Program) {
-                currentProgram = (ghidra.program.model.listing.Program) domObj;
-            }
+            releaseBridgeProgram();
+            currentProgram = (Program) next;
+            bridgeOwnsProgram = true;
 
             JsonObject result = new JsonObject();
             result.addProperty("status", "success");
-            result.addProperty("program", currentProgram.getName());
+            result.addProperty("program", currentProgram.getDomainFile().getName());
             return result;
 
         } catch (Exception e) {
@@ -3021,23 +3056,34 @@ public class GhidraCliBridge extends GhidraScript {
         }
     }
 
+    // The initial program belongs to HeadlessAnalyzer. Only release references
+    // acquired by getDomainObject(this, ...) above.
+    private boolean bridgeOwnsProgram;
+
+    private void saveCurrentProgram(TaskMonitor mon) throws Exception {
+        if (currentProgram != null && currentProgram.isChanged()) {
+            currentProgram.save("CLI changes", mon);
+        }
+    }
+
+    private void releaseBridgeProgram() {
+        if (bridgeOwnsProgram) currentProgram.release(this);
+        bridgeOwnsProgram = false;
+    }
+
     private JsonObject handleProgramClose() {
         if (currentProgram == null) {
             return errorResult("No program loaded");
         }
 
-        String programName = currentProgram.getName();
+        String programName = currentProgram.getDomainFile().getName();
 
-        // In headless mode, we release the program
         try {
-            Project project = state.getProject();
-            if (project != null) {
-                currentProgram.release(project);
-            }
+            saveCurrentProgram(jobMonitor());
+            releaseBridgeProgram();
         } catch (Exception e) {
-            // Best effort
+            return errorResult("Failed to close program: " + e);
         }
-
         currentProgram = null;
 
         JsonObject result = new JsonObject();
@@ -3084,7 +3130,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
 
         String exportFormat = getArgString(args, "format");
-        if (exportFormat == null) exportFormat = "json";
+        exportFormat = exportFormat == null ? "json" : exportFormat.toLowerCase(java.util.Locale.ROOT);
         String outputPath = getArgString(args, "output");
 
         if ("json".equals(exportFormat)) {
@@ -3109,15 +3155,10 @@ public class GhidraCliBridge extends GhidraScript {
             data.add("functions", functions);
 
             if (outputPath != null && !outputPath.isEmpty()) {
-                try (PrintWriter pw = new PrintWriter(new FileWriter(outputPath))) {
-                    Gson prettyGson = new GsonBuilder().setPrettyPrinting().create();
-                    pw.println(prettyGson.toJson(data));
-
-                    JsonObject result = new JsonObject();
-                    result.addProperty("status", "exported");
-                    result.addProperty("format", "json");
-                    result.addProperty("output", outputPath);
-                    return result;
+                try {
+                    String json = new GsonBuilder().setPrettyPrinting().create().toJson(data);
+                    java.nio.file.Files.writeString(new File(outputPath).toPath(), json + "\n");
+                    return exportedFile(outputPath, "json");
                 } catch (IOException e) {
                     return errorResult("Failed to write file: " + e.getMessage());
                 }
@@ -3147,40 +3188,49 @@ public class GhidraCliBridge extends GhidraScript {
                 classMap.put("hex", "ghidra.app.util.exporter.IntelHexExporter");
                 classMap.put("html", "ghidra.app.util.exporter.HtmlExporter");
 
-                String className = classMap.get(exportFormat.toLowerCase());
+                String className = classMap.get(exportFormat);
                 if (className == null) {
                     return errorResult("Unsupported export format: " + exportFormat
                         + " (supported: json, xml, c, binary, gzf, ascii/asm, hex, html)");
                 }
 
-                Class<?> exporterClass = Class.forName(className);
-                Object exporter = exporterClass.getDeclaredConstructor().newInstance();
-
-                // Resolve export(File, DomainObject, AddressSetView, TaskMonitor) by
-                // name + arity to tolerate signature drift across Ghidra versions.
-                java.lang.reflect.Method exportMethod = null;
-                for (java.lang.reflect.Method m : exporterClass.getMethods()) {
-                    if (m.getName().equals("export") && m.getParameterCount() == 4) {
-                        exportMethod = m;
-                        break;
+                Exporter exporter = (Exporter) Class.forName(className).getDeclaredConstructor().newInstance();
+                // IntelHexExporter truncates the destination before checking
+                // address width. Publish a HEX file only after a successful write.
+                File output = new File(outputPath).getAbsoluteFile();
+                boolean stage = "hex".equals(exportFormat);
+                File target = stage ? File.createTempFile("gcli-", ".hex", output.getParentFile()) : output;
+                try {
+                    if (!exporter.export(target, currentProgram, null, jobMonitor())) {
+                        return errorResult("Exporter rejected " + exportFormat + ": " + exporter.getMessageLog());
                     }
+                    jobMonitor().checkCancelled();
+                    if (stage) {
+                        if (target.length() == 0) return errorResult("Empty HEX export: " + outputPath);
+                        java.nio.file.Files.move(target.toPath(), output.toPath(),
+                            java.nio.file.StandardCopyOption.REPLACE_EXISTING);
+                    }
+                } finally {
+                    if (stage) java.nio.file.Files.deleteIfExists(target.toPath());
                 }
-                if (exportMethod == null) {
-                    return errorResult("Exporter has no 4-arg export method: " + exportFormat);
-                }
-
-                TaskMonitor mon = jobMonitor();
-                exportMethod.invoke(exporter, new File(outputPath), currentProgram, null, mon);
-
-                JsonObject result = new JsonObject();
-                result.addProperty("status", "exported");
-                result.addProperty("format", exportFormat);
-                result.addProperty("output", outputPath);
-                return result;
+                return exportedFile(outputPath, exportFormat);
             } catch (Exception e) {
-                return errorResult("Failed to export (" + exportFormat + "): " + e.getMessage());
+                return errorResult("Failed to export (" + exportFormat + "): " + e);
             }
         }
+    }
+
+    private JsonObject exportedFile(String path, String format) {
+        File file = new File(path);
+        if (!file.isFile() || file.length() == 0) {
+            return errorResult("Missing or empty " + format + " export: " + path);
+        }
+        JsonObject result = new JsonObject();
+        result.addProperty("status", "exported");
+        result.addProperty("format", format);
+        result.addProperty("output", path);
+        result.addProperty("bytes", file.length());
+        return result;
     }
 
     // ================================================================
@@ -5434,38 +5484,10 @@ public class GhidraCliBridge extends GhidraScript {
             return errorResult("Output path required");
         }
 
-        try {
-            // Use reflection to access BinaryExporter which may not always be available.
-            // The base Exporter.export() declares its second parameter as DomainObject
-            // (not Program), and the exact signature has drifted across Ghidra versions,
-            // so resolve the method by name + 4-arg arity rather than exact param types
-            // (a hardcoded Program.class lookup throws NoSuchMethodException on Ghidra 12).
-            Class<?> exporterClass = Class.forName("ghidra.app.util.exporter.BinaryExporter");
-            Object exporter = exporterClass.getDeclaredConstructor().newInstance();
-
-            java.lang.reflect.Method exportMethod = null;
-            for (java.lang.reflect.Method m : exporterClass.getMethods()) {
-                if (m.getName().equals("export") && m.getParameterCount() == 4) {
-                    exportMethod = m;
-                    break;
-                }
-            }
-            if (exportMethod == null) {
-                return errorResult(
-                    "BinaryExporter.export(File, DomainObject, AddressSetView, TaskMonitor) not found");
-            }
-
-            File outputFile = new File(outputPath);
-            TaskMonitor mon = jobMonitor();
-            exportMethod.invoke(exporter, outputFile, currentProgram, null, mon);
-
-            JsonObject result = new JsonObject();
-            result.addProperty("status", "exported");
-            result.addProperty("output", outputPath);
-            return result;
-        } catch (Exception e) {
-            return errorResult("Failed to export binary: " + e.getMessage());
-        }
+        JsonObject request = new JsonObject();
+        request.addProperty("format", "binary");
+        request.addProperty("output", outputPath);
+        return handleProgramExport(request);
     }
 
     // --- Disasm Handler ---
@@ -5656,7 +5678,7 @@ public class GhidraCliBridge extends GhidraScript {
             stats.addProperty("sections", sectionCount);
             stats.addProperty("data_types", dataTypeCount);
             stats.addProperty("instructions", instructionCount);
-            stats.addProperty("program_name", currentProgram.getName());
+            stats.addProperty("program_name", currentProgram.getDomainFile().getName());
             stats.addProperty("executable_format", currentProgram.getExecutableFormat());
             String compiler = currentProgram.getCompiler();
             stats.addProperty("compiler", (compiler != null && !compiler.isEmpty()) ? compiler : "Unknown");
@@ -5907,7 +5929,7 @@ public class GhidraCliBridge extends GhidraScript {
         }
         String message = "read-only script modified the program: " + scriptFile.getName()
             + " ran with --read-only but the modification number of "
-            + currentProgram.getName() + " changed from " + before + " to " + after
+            + currentProgram.getDomainFile().getName() + " changed from " + before + " to " + after
             + ". Run it without --read-only so it gets exclusive access.";
         printerr("READ-ONLY VIOLATION: " + message);
         JsonObject err = errorResult(message, "read_only_violation");
@@ -5995,7 +6017,7 @@ public class GhidraCliBridge extends GhidraScript {
             m.addProperty("manifest_error", e.getMessage());
         }
         if (currentProgram != null) {
-            m.addProperty("program", currentProgram.getName());
+            m.addProperty("program", currentProgram.getDomainFile().getName());
             String binSha = currentProgram.getExecutableSHA256();
             if (binSha != null && !binSha.isEmpty()) m.addProperty("binary_sha256", binSha);
             m.addProperty("executable_format", currentProgram.getExecutableFormat());

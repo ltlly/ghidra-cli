@@ -7,7 +7,7 @@ mod ghidra;
 mod ipc;
 mod query;
 
-use clap::Parser;
+use clap::{CommandFactory, Parser};
 use cli::{Cli, Commands, QueryOptions};
 use config::Config;
 use error::GhidraError;
@@ -23,6 +23,34 @@ use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
 fn main() {
+    if std::env::args_os().len() == 1
+        || (std::env::args_os().len() == 2 && std::env::args_os().nth(1).is_some_and(|a| a == "-h"))
+    {
+        let mut help = Cli::command()
+            .mut_subcommands(|cmd| {
+                let common = matches!(
+                    cmd.get_name(),
+                    "import"
+                        | "summary"
+                        | "function"
+                        | "decompile"
+                        | "disasm"
+                        | "strings"
+                        | "x-ref"
+                        | "find"
+                        | "program"
+                        | "status"
+                        | "doctor"
+                );
+                cmd.hide(!common)
+            })
+            .after_help("All commands: ghidra --help   Command details: ghidra <command> --help");
+        if let Err(err) = write_stdout_line(&help.render_help().to_string()) {
+            eprintln!("{err}");
+            std::process::exit(1);
+        }
+        return;
+    }
     let cli = Cli::parse();
 
     apply_global_env_overrides(&cli);
@@ -114,10 +142,7 @@ fn run_command(cli: Cli) -> anyhow::Result<()> {
         Commands::Project(args) => handle_project_command(args.command.clone()),
         // Commands requiring bridge
         _ if requires_bridge(&cli.command) => run_with_bridge(cli),
-        _ => {
-            println!("Command not yet implemented");
-            Ok(())
-        }
+        _ => anyhow::bail!("Command not yet implemented"),
     }
 }
 
@@ -491,12 +516,40 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
     // Reject a malformed --filter up front, before any bridge work: the bridge
     // fetch for a filtered query pulls the *full* dataset, so failing late
     // wastes that transfer (and used to silently dump it — TODO.md Bug 2).
-    if let Some(opts) = extract_query_options(&cli.command) {
+    let opts = extract_query_options(&cli.command);
+    if let Some(opts) = &opts {
         if let Some(expr) = &opts.filter {
             filter::Filter::parse(expr).map_err(describe_query_error)?;
         }
     }
 
+    let explicit_format = match &cli.command {
+        Commands::Diff(cli::DiffCommands::Programs(a)) => a.format.as_deref(),
+        Commands::Diff(cli::DiffCommands::Functions(a)) => a.format.as_deref(),
+        _ => opts.as_ref().and_then(|o| o.format.as_deref()),
+    }
+    .map(OutputFormat::from_str)
+    .transpose()?;
+    match (&cli.command, explicit_format) {
+        (Commands::Program(cli::ProgramCommands::Export(a)), _)
+            if !a.format.eq_ignore_ascii_case("json") && a.output.is_none() =>
+        {
+            anyhow::bail!("program export {} requires -o FILE", a.format)
+        }
+        (
+            Commands::Decompile(_) | Commands::Function(cli::FunctionCommands::Decompile(_)),
+            Some(OutputFormat::C),
+        )
+        | (
+            Commands::Disasm(_) | Commands::Function(cli::FunctionCommands::Disasm(_)),
+            Some(OutputFormat::Asm),
+        )
+        | (Commands::Memory(cli::MemoryCommands::Read(_)), Some(OutputFormat::Hex)) => (),
+        (_, Some(OutputFormat::C | OutputFormat::Asm | OutputFormat::Hex)) => {
+            anyhow::bail!("Use -o c for decompile, -o asm for disasm or -o hex for memory read")
+        }
+        _ => (),
+    }
     let config = load_config(&cli.projects_dir)?;
 
     // Extract project from command args, fall back to global --project, then config default
@@ -519,9 +572,15 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
     use serde_json::json;
     let result = match &cli.command {
         Commands::Import(args) => {
-            let binary_path = PathBuf::from(&args.binary);
-            if !binary_path.exists() {
-                anyhow::bail!("Binary not found: {}", args.binary);
+            let binary_path = std::path::absolute(&args.binary)?;
+            if !binary_path.is_file() {
+                anyhow::bail!("Binary not found or not a regular file: {}", args.binary);
+            }
+            let requested = args.program.as_deref().or(cli.program.as_deref());
+            if requested
+                .is_some_and(|s| s.is_empty() || s.contains(['/', '\\']) || matches!(s, "." | ".."))
+            {
+                anyhow::bail!("--program must be a file name for import");
             }
 
             // Acquire a bridge connection and the imported program's name. Three
@@ -533,7 +592,7 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
             //      launch and driven over TCP below).
             // The launch is bounded (the bridge binds its socket before analysis);
             // analysis afterwards runs as an unbounded TCP operation.
-            let (client, program_name) =
+            let (mut client, program_name) =
                 if let Some(port) = bridge::is_bridge_running(&project_path) {
                     // is_bridge_running() already proved the bridge process is alive
                     // and its socket is accepting; a busy bridge just queues this
@@ -542,14 +601,8 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                     if !cli.quiet {
                         eprintln!("Importing into running bridge...");
                     }
-                    let result = client.import_binary(&args.binary, args.program.as_deref())?;
-                    let name = args.program.clone().unwrap_or_else(|| {
-                        result
-                            .get("program")
-                            .and_then(|p| p.as_str())
-                            .unwrap_or("unknown")
-                            .to_string()
-                    });
+                    let result = client.import_binary(&binary_path.to_string_lossy(), requested)?;
+                    let name = imported_name(&result)?;
                     client.open_program(&name)?;
                     (client, name)
                 } else if project_has_program_data(&project_path) {
@@ -562,14 +615,8 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                         BridgeStartMode::Project,
                     )?;
                     let client = BridgeClient::new(port);
-                    let result = client.import_binary(&args.binary, args.program.as_deref())?;
-                    let name = args.program.clone().unwrap_or_else(|| {
-                        result
-                            .get("program")
-                            .and_then(|p| p.as_str())
-                            .unwrap_or("unknown")
-                            .to_string()
-                    });
+                    let result = client.import_binary(&binary_path.to_string_lossy(), requested)?;
+                    let name = imported_name(&result)?;
                     client.open_program(&name)?;
                     (client, name)
                 } else {
@@ -583,8 +630,20 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                     // whose program persistence depended on HeadlessAnalyzer's
                     // post-script teardown commit — a commit `stop` could kill
                     // mid-write (the macOS "program file(s) not found" failures).
-                    let name =
-                        bridge::import_oneshot(&project_path, &binary_path, &ghidra_install_dir)?;
+                    // Headless -import always uses the source basename. Stage a
+                    // named copy only when an explicit alias was requested.
+                    let staging;
+                    let source = if let Some(alias) = requested
+                        .filter(|n| Some(*n) != binary_path.file_name().and_then(|s| s.to_str()))
+                    {
+                        staging = tempfile::tempdir()?;
+                        let path = staging.path().join(alias);
+                        std::fs::copy(&binary_path, &path)?;
+                        path
+                    } else {
+                        binary_path
+                    };
+                    let name = bridge::import_oneshot(&project_path, &source, &ghidra_install_dir)?;
                     if !cli.quiet {
                         eprintln!("Starting Ghidra bridge...");
                     }
@@ -612,20 +671,21 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
                 if !cli.quiet {
                     eprintln!("Analyzing {}...", program_name);
                 }
+                client.set_expected_program(Some(program_name.clone()));
                 let d = client.analyze()?;
-                if !cli.quiet {
+                if !cli.quiet && !is_partial(&d) {
                     eprintln!("Analysis complete!");
                 }
                 d
             };
 
-            if !cli.quiet {
+            if !cli.quiet && !is_partial(&analyze_data) {
                 eprintln!("Successfully imported as: {}", program_name);
             }
             json!({
                 "command": "import",
                 "program": program_name,
-                "status": "success",
+                "status": if is_partial(&analyze_data) { "partial" } else { "success" },
                 "data": { "analyze": analyze_data }
             })
         }
@@ -711,15 +771,23 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
         check_dotnet_decompile_warning(&cli.command, &result);
     }
 
-    // Determine output format: explicit -o flag > --json/--pretty > TTY detection
-    let opts = extract_query_options(&cli.command);
-    let explicit_format = opts
-        .as_ref()
-        .and_then(|o| o.format.as_ref())
-        .map(|f| OutputFormat::from_str(f))
-        .transpose()
-        .ok()
-        .flatten();
+    let detail = result
+        .pointer("/data/analyze")
+        .or_else(|| result.get("data"))
+        .unwrap_or(&result);
+    if !cli.quiet {
+        if let Some(messages) = detail.get("diagnostics") {
+            eprintln!("Ghidra diagnostics: {messages}");
+        }
+    }
+    let partial = is_partial(&result).then(|| {
+        detail
+            .get("message")
+            .or_else(|| result.get("message"))
+            .and_then(|v| v.as_str())
+            .unwrap_or("One or more operations failed")
+            .to_owned()
+    });
 
     let format = if let Some(fmt) = explicit_format {
         fmt
@@ -734,19 +802,50 @@ fn run_with_bridge(cli: Cli) -> anyhow::Result<()> {
     // Unwrap bridge response envelopes before formatting
     let values = unwrap_bridge_response(result);
 
-    // Apply Rust-side query processing (filter, fields, sort) if QueryOptions are present.
-    // A parse error (e.g. malformed --filter) must abort: falling through to the
-    // default formatter would dump the entire unfiltered dataset (TODO.md Bug 2).
-    if let Some(opts) = &opts {
-        if let Some(query) = Query::from_options(opts, format).map_err(describe_query_error)? {
-            let output = query.process_results(values)?;
-            return emit_output(&output, format);
-        }
+    let query = opts
+        .as_ref()
+        .map(|o| Query::from_options(o, format))
+        .transpose()
+        .map_err(describe_query_error)?
+        .flatten();
+    let output = match query {
+        Some(query) => query.process_results(values)?,
+        None => DefaultFormatter.format(&values, format)?,
+    };
+    emit_output(&output, format)?;
+    if let Some(message) = partial {
+        anyhow::bail!("Partial result: {message}");
     }
+    Ok(())
+}
 
-    let formatter = DefaultFormatter;
-    let output = formatter.format(&values, format)?;
-    emit_output(&output, format)
+fn imported_name(value: &serde_json::Value) -> anyhow::Result<String> {
+    value
+        .get("program")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow::anyhow!("Import did not return a saved program name"))
+}
+
+fn is_partial(value: &serde_json::Value) -> bool {
+    value.get("status").and_then(|v| v.as_str()) == Some("partial")
+}
+
+fn export_path(path: &str) -> anyhow::Result<String> {
+    anyhow::ensure!(!path.is_empty(), "Expected a non-empty output path");
+    Ok(std::path::absolute(path)?.to_string_lossy().into_owned())
+}
+
+/// A running bridge may predate the exporter checks.
+fn check_export(path: &str, result: serde_json::Value) -> anyhow::Result<serde_json::Value> {
+    let file =
+        std::fs::metadata(path).map_err(|err| anyhow::anyhow!("Missing export {path}: {err}"))?;
+    anyhow::ensure!(
+        file.is_file() && file.len() > 0,
+        "Missing or empty export: {path}"
+    );
+    Ok(result)
 }
 
 /// Print command output. Empty JSON output is never a success: a JSON
@@ -762,7 +861,7 @@ fn emit_output(output: &str, format: OutputFormat) -> anyhow::Result<()> {
         }
         return Ok(());
     }
-    let _ = write_stdout_line(output)?;
+    let _ = write_stdout_line(output.strip_suffix('\n').unwrap_or(output))?;
     Ok(())
 }
 
@@ -923,13 +1022,18 @@ fn describe_query_error(err: GhidraError) -> anyhow::Error {
 /// the bridge validates the same file the script wrote, regardless of the CWD
 /// the bridge JVM inherited. A trailing `:<digits>` is treated as MIN_ROWS;
 /// anything else (e.g. a Windows drive letter) stays part of the path.
-fn parse_expect_spec(spec: &str) -> serde_json::Value {
+fn parse_expect_spec(spec: &str) -> anyhow::Result<serde_json::Value> {
     let (path_part, min_rows) = match spec.rsplit_once(':') {
-        Some((p, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => {
-            (p, n.parse::<u64>().ok())
-        }
+        Some((p, n)) if !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()) => (
+            p,
+            Some(
+                n.parse::<i64>()
+                    .map_err(|_| anyhow::anyhow!("Invalid --expect minimum row count: {n}"))?,
+            ),
+        ),
         _ => (spec, None),
     };
+    anyhow::ensure!(!path_part.is_empty(), "--expect requires a file path");
     let abs = std::path::absolute(path_part)
         .map(|p| p.to_string_lossy().into_owned())
         .unwrap_or_else(|_| path_part.to_string());
@@ -938,7 +1042,7 @@ fn parse_expect_spec(spec: &str) -> serde_json::Value {
     if let Some(n) = min_rows {
         obj.insert("min_rows".to_string(), serde_json::json!(n));
     }
-    serde_json::Value::Object(obj)
+    Ok(serde_json::Value::Object(obj))
 }
 
 /// The bridge's list handlers only support a literal substring match on the
@@ -984,12 +1088,12 @@ fn execute_via_bridge(
                 eprintln!("Analyzing...");
             }
             let result = client.analyze()?;
-            if !quiet {
+            if !quiet && !is_partial(&result) {
                 eprintln!("Analysis complete!");
             }
             Ok(json!({
                 "command": "analyze",
-                "status": "success",
+                "status": if is_partial(&result) { "partial" } else { "success" },
                 "data": result
             }))
         }
@@ -1224,7 +1328,12 @@ fn execute_via_bridge(
                 }
                 ProgramCommands::Info(_) => client.program_info(),
                 ProgramCommands::Export(args) => {
-                    client.program_export(&args.format, args.output.as_deref())
+                    if let Some(path) = &args.output {
+                        let path = export_path(path)?;
+                        check_export(&path, client.program_export(&args.format, Some(&path))?)
+                    } else {
+                        client.program_export(&args.format, None)
+                    }
                 }
             }
         }
@@ -1425,7 +1534,10 @@ fn execute_via_bridge(
             match cmd {
                 PatchCommands::Bytes(args) => client.patch_bytes(&args.address, &args.hex),
                 PatchCommands::Nop(args) => client.patch_nop(&args.address, args.count),
-                PatchCommands::Export(args) => client.patch_export(&args.output),
+                PatchCommands::Export(args) => {
+                    let path = export_path(&args.output)?;
+                    check_export(&path, client.patch_export(&path)?)
+                }
             }
         }
         Commands::Script(cmd) => {
@@ -1439,8 +1551,11 @@ fn execute_via_bridge(
                     let path = std::fs::canonicalize(&args.script_path)
                         .map(|p| p.to_string_lossy().into_owned())
                         .unwrap_or_else(|_| args.script_path.clone());
-                    let expect: Vec<serde_json::Value> =
-                        args.expect.iter().map(|s| parse_expect_spec(s)).collect();
+                    let expect: Vec<serde_json::Value> = args
+                        .expect
+                        .iter()
+                        .map(|s| parse_expect_spec(s))
+                        .collect::<anyhow::Result<_>>()?;
                     let value = client.script_run(
                         &path,
                         &args.args,
@@ -1489,10 +1604,18 @@ fn execute_via_bridge(
                 }
             }
 
-            Ok(json!({
-                "commands_parsed": lines.len(),
-                "results": results
-            }))
+            let failures = results
+                .iter()
+                .filter(|r| r.get("error").is_some() || is_partial(&r["result"]))
+                .count();
+            let mut batch = json!({ "commands_parsed": lines.len(), "results": results });
+            if failures > 0 {
+                batch["status"] = json!("partial");
+                batch["message"] = json!(format!(
+                    "{failures} batch command(s) failed or returned partial results"
+                ));
+            }
+            Ok(batch)
         }
         Commands::Stats(_) => client.stats(),
         Commands::Rename(args) => client.symbol_rename(&args.old_name, &args.new_name),
@@ -1758,6 +1881,8 @@ fn handle_bridge_ping(
         } else {
             let _ = write_stdout_line("Bridge is not responding")?;
         }
+        anyhow::ensure!(responsive, "Bridge is not responding");
+        return Ok(());
     } else if json_output {
         let val = serde_json::json!({
             "status": "stopped",
@@ -1776,7 +1901,7 @@ fn handle_bridge_ping(
         ))?;
     }
 
-    Ok(())
+    anyhow::bail!("No bridge running for project: {}", project_path.display())
 }
 
 fn handle_bridge_jobs(
@@ -2041,6 +2166,7 @@ fn handle_init() -> anyhow::Result<()> {
 }
 
 fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
+    let mut failed = false;
     println!("Ghidra CLI Doctor");
     println!("=================\n");
 
@@ -2059,15 +2185,18 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
                     if c.verify_installation().is_ok() {
                         println!("  analyzeHeadless: OK");
                     } else {
+                        failed = true;
                         println!("  analyzeHeadless: NOT FOUND");
                     }
                 }
                 Err(e) => {
+                    failed = true;
                     println!("  Error: {}", e);
                 }
             }
         }
         Err(e) => {
+            failed = true;
             println!("FAILED");
             println!("  Error: {}", e);
         }
@@ -2101,6 +2230,7 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
                 match ghidra::bridge::compile_check(install, &info.home) {
                     Ok(()) => println!("OK"),
                     Err(errs) => {
+                        failed = true;
                         println!("FAILED");
                         for line in errs.lines() {
                             println!("  {}", line);
@@ -2110,6 +2240,7 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
             }
         }
         JavaStatus::JreNoCompiler { home, major } => {
+            failed = true;
             println!("FAILED");
             println!(
                 "  JRE detected: Java {} at {} has no javac / jdk.compiler module.",
@@ -2123,6 +2254,7 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
             println!("  Install a JDK, or select one with --java-home / GHIDRA_CLI_JAVA_HOME / config `java_home`.");
         }
         JavaStatus::WrongVersion { home, major, min } => {
+            failed = true;
             println!("FAILED");
             println!(
                 "  JDK {} at {} is below the required JDK {}+.",
@@ -2132,6 +2264,7 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
             );
         }
         JavaStatus::NotFound => {
+            failed = true;
             println!("FAILED");
             println!(
                 "  No Java found. Install a full JDK {}+ or set --java-home.",
@@ -2156,6 +2289,7 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
             );
         }
         Err(e) => {
+            failed = true;
             println!("FAILED");
             println!("  Error: {}", e);
         }
@@ -2170,11 +2304,13 @@ fn handle_doctor(projects_dir: &Option<PathBuf>) -> anyhow::Result<()> {
             println!("  Exists: {}", if path.exists() { "yes" } else { "no" });
         }
         Err(e) => {
+            failed = true;
             println!("FAILED");
             println!("  Error: {}", e);
         }
     }
 
+    anyhow::ensure!(!failed, "One or more doctor checks failed");
     println!("\nDone!");
     Ok(())
 }

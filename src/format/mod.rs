@@ -72,9 +72,64 @@ impl Formatter for DefaultFormatter {
             OutputFormat::Compact => format_compact(data),
             OutputFormat::Full => format_full(data),
             OutputFormat::Minimal | OutputFormat::Ids => format_minimal(data),
-            _ => {
-                // For other formats, default to JSON
-                serde_json::to_string_pretty(data).map_err(|e| e.into())
+            OutputFormat::C | OutputFormat::Hex | OutputFormat::Asm => {
+                let mut lines = Vec::new();
+                for row in data {
+                    let row = serde_json::to_value(row)?;
+                    let field = |key: &str| {
+                        row[key].as_str().ok_or_else(|| {
+                            GhidraError::InvalidFormat(format!("{format:?} requires a {key} field"))
+                        })
+                    };
+                    let text = match format {
+                        OutputFormat::C => field("code")?.trim_end().to_owned(),
+                        OutputFormat::Hex => field("hex")?.to_owned(),
+                        _ => {
+                            let operands = row["operands"].as_array().ok_or_else(|| {
+                                GhidraError::InvalidFormat("asm requires operands".into())
+                            })?;
+                            let args = operands
+                                .iter()
+                                .map(format_json_value)
+                                .collect::<Vec<_>>()
+                                .join(", ");
+                            format!("{}: {} {}", field("address")?, field("mnemonic")?, args)
+                                .trim_end()
+                                .to_owned()
+                        }
+                    };
+                    if text.is_empty() {
+                        return Err(GhidraError::InvalidFormat(format!(
+                            "Empty {format:?} output"
+                        )));
+                    }
+                    lines.push(text);
+                }
+                Ok(lines.join("\n"))
+            }
+            OutputFormat::Tree => {
+                fn render(value: &JsonValue, depth: usize, out: &mut String) {
+                    let mut child = |name: &str, v: &JsonValue| {
+                        out.push_str(&format!("{}{}:", "  ".repeat(depth), name));
+                        if v.is_object() || v.is_array() {
+                            out.push('\n');
+                            render(v, depth + 1, out);
+                        } else {
+                            out.push_str(&format!(" {}\n", format_json_value(v)));
+                        }
+                    };
+                    match value {
+                        JsonValue::Object(map) => map.iter().for_each(|(k, v)| child(k, v)),
+                        JsonValue::Array(rows) => rows
+                            .iter()
+                            .enumerate()
+                            .for_each(|(i, v)| child(&i.to_string(), v)),
+                        _ => unreachable!(),
+                    }
+                }
+                let mut out = String::new();
+                render(&serde_json::to_value(data)?, 0, &mut out);
+                Ok(out)
             }
         }
     }
@@ -146,34 +201,24 @@ fn format_csv<T: Serialize>(data: &[T], delimiter: char) -> Result<String> {
         return Ok(String::new());
     };
 
-    let mut result = String::new();
-
-    // Header
-    result.push_str(&keys.join(&delimiter.to_string()));
-    result.push('\n');
-
-    // Rows
-    for item in &json_data {
-        if let JsonValue::Object(map) = item {
-            let row: Vec<String> = keys
-                .iter()
-                .map(|k| {
-                    map.get(k)
-                        .map(format_csv_value)
-                        .unwrap_or_else(|| "".to_string())
-                })
-                .collect();
-            result.push_str(&row.join(&delimiter.to_string()));
-            result.push('\n');
-        }
+    let mut writer = csv::WriterBuilder::new()
+        .delimiter(delimiter as u8)
+        .from_writer(Vec::new());
+    let invalid = |e: csv::Error| GhidraError::InvalidFormat(e.to_string());
+    writer.write_record(&keys).map_err(invalid)?;
+    for row in &json_data {
+        writer
+            .write_record(
+                keys.iter()
+                    .map(|key| row.get(key).map(format_csv_value).unwrap_or_default()),
+            )
+            .map_err(invalid)?;
     }
-
-    Ok(result)
+    let bytes = writer.into_inner().map_err(|e| e.into_error())?;
+    String::from_utf8(bytes).map_err(|e| GhidraError::InvalidFormat(e.to_string()))
 }
 
-/// CSV cell rendering. Arrays join with `;` (never with `, `): format_csv does
-/// no field quoting, so a `, `-joined array (e.g. `tags`, `operands`) would
-/// inject the delimiter and shift every subsequent column.
+/// Join array members within a cell. The CSV writer quotes delimiters and newlines.
 fn format_csv_value(value: &JsonValue) -> String {
     match value {
         JsonValue::Array(arr) => arr
@@ -476,6 +521,30 @@ mod tests {
         let formatter = DefaultFormatter;
         let result = formatter.format(&data, OutputFormat::Json).unwrap();
         assert!(result.contains("test"));
+    }
+
+    #[test]
+    fn specialized_output_and_quoted_delimiters() {
+        let f = DefaultFormatter;
+        let row = [
+            json!({"address":"10", "mnemonic":"ret", "operands":[], "code":"return;", "hex":"c3"}),
+        ];
+        assert_eq!(f.format(&row, OutputFormat::C).unwrap(), "return;");
+        assert_eq!(f.format(&row, OutputFormat::Asm).unwrap(), "10: ret");
+        assert_eq!(f.format(&row, OutputFormat::Hex).unwrap(), "c3");
+        assert!(f
+            .format(&row, OutputFormat::Tree)
+            .unwrap()
+            .contains("  address: 10"));
+        assert!(f.format(&[json!({})], OutputFormat::C).is_err());
+        let name = "a,b\t\"c\nd";
+        for (fmt, delimiter) in [(OutputFormat::Csv, b','), (OutputFormat::Tsv, b'\t')] {
+            let text = f.format(&[json!({"name":name})], fmt).unwrap();
+            let mut reader = csv::ReaderBuilder::new()
+                .delimiter(delimiter)
+                .from_reader(text.as_bytes());
+            assert_eq!(&reader.records().next().unwrap().unwrap()[0], name);
+        }
     }
 
     #[test]

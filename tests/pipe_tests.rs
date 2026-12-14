@@ -23,6 +23,7 @@ enum MockBehavior {
     Empty,
     Large(usize),
     Error(String),
+    Partial,
     CloseWithoutResponse,
     Slow(Duration),
 }
@@ -199,6 +200,9 @@ fn handle_mock_client(
     behavior: Arc<Mutex<MockBehavior>>,
     large_status: Arc<AtomicBool>,
 ) {
+    // BSD/macOS can inherit O_NONBLOCK from the listener. A newly accepted
+    // connection may not have sent its first byte yet.
+    stream.set_nonblocking(false).unwrap();
     let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(10)));
 
@@ -295,6 +299,9 @@ fn handle_mock_client(
                     json!({"status": "success", "data": {"functions": funcs, "count": n}})
                 }
                 MockBehavior::Error(msg) => json!({"status": "error", "message": msg}),
+                MockBehavior::Partial => json!({"status":"success", "data": {
+                    "status":"partial", "message":"analysis incomplete", "diagnostics":["sample warning"], "function_count":1
+                }}),
                 MockBehavior::CloseWithoutResponse => return,
                 MockBehavior::Slow(dur) => {
                     thread::sleep(dur);
@@ -786,5 +793,51 @@ srv.close()
         assert_eq!(rc, 0, "zsh inline swap stderr: {err}");
         assert!(out.contains("1\n"), "zsh inline swap out: {out:?}");
         let _ = run_shell_with_timeout("/bin/sh", &stop_cmd, &env, Duration::from_secs(10));
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn failure_status_preserves_partial_json_and_rejects_empty_exports() {
+    let mock = MockBridge::start("partial-output");
+    let invoke = |args: &[&str]| {
+        Command::new(assert_cmd::cargo::cargo_bin!("ghidra"))
+            .envs(mock.env_pairs())
+            .args(["--json", "--projects-dir"])
+            .arg(&mock.projects_dir)
+            .args(["--project", &mock.project_name])
+            .args(args)
+            .output()
+            .unwrap()
+    };
+    mock.set_behavior(MockBehavior::Partial);
+    let analysis = invoke(&["analyze"]);
+    assert_eq!(analysis.status.code(), Some(1));
+    let data: serde_json::Value = serde_json::from_slice(&analysis.stdout).unwrap();
+    assert_eq!(data[0]["status"], "partial");
+    assert_eq!(data[0]["data"]["function_count"], 1);
+    let err = String::from_utf8_lossy(&analysis.stderr);
+    assert!(err.contains("sample warning") && err.contains("analysis incomplete"));
+    assert!(!err.contains("Analysis complete!"));
+    mock.set_behavior(MockBehavior::Normal);
+    let artifact = mock.home.path().join("empty.hex");
+    std::fs::write(&artifact, []).unwrap();
+    let export = invoke(&["program", "export", "hex", "-o", artifact.to_str().unwrap()]);
+    assert!(!export.status.success());
+    assert!(export.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&export.stderr).contains("empty export"));
+    let batch = mock.home.path().join("sample.batch");
+    std::fs::write(&batch, "function list\ninvalid-command\n").unwrap();
+    let result = invoke(&["batch", batch.to_str().unwrap()]);
+    assert_eq!(result.status.code(), Some(1));
+    assert!(String::from_utf8_lossy(&result.stdout).contains("invalid-command"));
+    for args in [
+        vec!["function", "list", "-o", "bogus"],
+        vec!["decompile", "one", "--target", "two"],
+        vec!["query", "bogus"],
+    ] {
+        let bad = invoke(&args);
+        assert_eq!(bad.status.code(), Some(2));
+        assert!(bad.stdout.is_empty());
     }
 }
