@@ -357,18 +357,8 @@ pub fn import_oneshot(
         .stderr(Stdio::piped());
 
     // Own process group so the whole JVM tree is killable as a unit (parity with
-    // start_bridge), avoiding orphaned JVMs holding pipes open.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
+    // start_bridge), and isolate inherited FDs >= 3 so no caller pipe survives exec.
+    configure_child_process(&mut cmd);
 
     info!("Ghidra one-shot import command: {:?}", cmd);
     let mut child = cmd
@@ -505,21 +495,11 @@ pub fn start_bridge(
         .stderr(Stdio::piped());
 
     // Spawn the JVM tree in its own process group so the whole tree (the
-    // analyzeHeadless wrapper AND the java grandchild) is killable as a unit.
-    // Without this, killing only the direct child leaves an orphaned JVM that
-    // holds the stdout/stderr pipes open — which previously hung the CLI.
-    #[cfg(unix)]
-    {
-        use std::os::unix::process::CommandExt;
-        // New group whose id equals the child (wrapper) pid — the group leader.
-        cmd.process_group(0);
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
-        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
-    }
+    // analyzeHeadless wrapper AND the java grandchild) is killable as a unit,
+    // and mark any inherited FDs >= 3 as CLOEXEC so the persistent JVM cannot
+    // hold a caller's pipe write-end open and stall downstream readers (e.g.
+    // `ghidra ... | jq`) waiting for EOF.
+    configure_child_process(&mut cmd);
 
     info!("Ghidra command: {:?}", cmd);
 
@@ -717,6 +697,98 @@ fn poll_until_ready(
         }
         std::thread::sleep(poll_interval);
     }
+}
+
+/// Isolate a spawned Ghidra subprocess: own process group (so the whole
+/// wrapper+JVM tree is killable as a unit) and, on Unix, mark any inherited
+/// file descriptors >= 3 as `FD_CLOEXEC` before `exec`.
+///
+/// Without `FD_CLOEXEC`, a shell redirection, wrapper script, or parent runner
+/// holding an open pipe FD >= 3 leaks that write-end into `analyzeHeadless` ->
+/// `launch.sh` -> `java`. Even after the `ghidra` CLI exits, the persistent
+/// bridge JVM keeps the pipe open forever, stalling downstream `jq`/readers
+/// waiting for EOF (reproducible whenever a cold-start happens under an open
+/// inheritable FD).
+fn configure_child_process(cmd: &mut Command) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        // New group whose id equals the child (wrapper) pid — the group leader.
+        cmd.process_group(0);
+
+        // Collect open non-CLOEXEC FDs >= 3 in the parent before fork() so
+        // pre_exec only invokes async-signal-safe `fcntl`. Setting FD_CLOEXEC
+        // (instead of calling close()) also leaves Rust's own CLOEXEC
+        // exec-error reporting pipe untouched until exec succeeds.
+        let inheritable_fds = collect_inheritable_fds();
+        if !inheritable_fds.is_empty() {
+            unsafe {
+                cmd.pre_exec(move || {
+                    for &fd in &inheritable_fds {
+                        let flags = libc::fcntl(fd, libc::F_GETFD);
+                        if flags >= 0 {
+                            libc::fcntl(fd, libc::F_SETFD, flags | libc::FD_CLOEXEC);
+                        }
+                    }
+                    Ok(())
+                });
+            }
+        }
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+        cmd.creation_flags(CREATE_NEW_PROCESS_GROUP);
+    }
+}
+
+/// Return all currently open file descriptors >= 3 that lack `FD_CLOEXEC`.
+#[cfg(unix)]
+fn collect_inheritable_fds() -> Vec<libc::c_int> {
+    let mut fds = Vec::new();
+    let fd_dir = if Path::new("/dev/fd").is_dir() {
+        Some("/dev/fd")
+    } else if Path::new("/proc/self/fd").is_dir() {
+        Some("/proc/self/fd")
+    } else {
+        None
+    };
+
+    if let Some(dir) = fd_dir {
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                if let Ok(fd) = entry.file_name().to_string_lossy().parse::<libc::c_int>() {
+                    if fd >= 3 {
+                        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+                        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+                            fds.push(fd);
+                        }
+                    }
+                }
+            }
+            return fds;
+        }
+    }
+
+    let mut rl = libc::rlimit {
+        rlim_cur: 0,
+        rlim_max: 0,
+    };
+    let max_fd = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut rl) } == 0
+        && rl.rlim_cur != libc::RLIM_INFINITY
+    {
+        rl.rlim_cur.min(65536) as libc::c_int
+    } else {
+        1024
+    };
+    for fd in 3..max_fd {
+        let flags = unsafe { libc::fcntl(fd, libc::F_GETFD) };
+        if flags >= 0 && (flags & libc::FD_CLOEXEC) == 0 {
+            fds.push(fd);
+        }
+    }
+    fds
 }
 
 /// Kill an entire spawned process tree (group), then reap the direct child.
@@ -1098,5 +1170,61 @@ mod tests {
             "grandchild {} should be dead after kill_process_tree",
             grandchild
         );
+    }
+
+    /// Prove that `configure_child_process` prevents a long-lived child from
+    /// inheriting non-CLOEXEC FDs >= 3 (such as a shell's saved pipe write-end),
+    /// so the reader reaches EOF immediately once the parent closes its end.
+    #[cfg(unix)]
+    #[test]
+    fn configure_child_process_does_not_leak_extra_pipe_fds() {
+        let mut fds = [-1 as libc::c_int; 2];
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0, "pipe() failed");
+        let (read_fd, write_fd) = (fds[0], fds[1]);
+
+        // Ensure write_fd does NOT have FD_CLOEXEC (simulating a shell `3>&1` pipe).
+        let flags = unsafe { libc::fcntl(write_fd, libc::F_GETFD) };
+        assert!(flags >= 0);
+        assert_eq!(
+            unsafe { libc::fcntl(write_fd, libc::F_SETFD, flags & !libc::FD_CLOEXEC) },
+            0
+        );
+
+        let mut cmd = std::process::Command::new("sh");
+        cmd.arg("-c").arg("sleep 300");
+        cmd.stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        configure_child_process(&mut cmd);
+
+        let mut child = cmd.spawn().expect("spawn sleep child");
+        // Close parent's write end; if the child inherited write_fd, poll() will time out.
+        unsafe {
+            libc::close(write_fd);
+        }
+
+        let mut pfd = libc::pollfd {
+            fd: read_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let poll_rc = unsafe { libc::poll(&mut pfd, 1, 2000) };
+        let mut buf = [0u8; 16];
+        let read_rc = if poll_rc > 0 {
+            unsafe { libc::read(read_fd, buf.as_mut_ptr().cast(), buf.len()) }
+        } else {
+            -1
+        };
+
+        unsafe {
+            libc::close(read_fd);
+        }
+        kill_process_tree(&mut child);
+
+        assert!(
+            poll_rc > 0,
+            "reader did not get EOF within 2s — child inherited extra pipe FD"
+        );
+        assert_eq!(read_rc, 0, "expected EOF (0 bytes) on read_fd");
     }
 }

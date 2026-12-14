@@ -307,11 +307,27 @@ impl BridgeClient {
         request: &BridgeRequest,
         read_timeout: Option<Duration>,
     ) -> Result<serde_json::Value> {
+        self.send_request_with_connect(request, read_timeout, true)
+    }
+
+    fn send_request_with_connect(
+        &self,
+        request: &BridgeRequest,
+        read_timeout: Option<Duration>,
+        retry_connect: bool,
+    ) -> Result<serde_json::Value> {
         let command = request.command.as_str();
         let addr: std::net::SocketAddr = format!("127.0.0.1:{}", self.port)
             .parse()
             .map_err(|e| anyhow::anyhow!("Invalid address: {}", e))?;
-        let mut stream = connect_with_retry(&addr)?;
+        let mut stream = if retry_connect {
+            connect_with_retry(&addr)?
+        } else {
+            let timeout = read_timeout.unwrap_or(CONTROL_TIMEOUT);
+            TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
+                anyhow::anyhow!("Failed to connect to bridge on port {}: {}", addr.port(), e)
+            })?
+        };
         // `None` => blocking reads (no timeout). A long analysis can exceed any
         // fixed cap, so callers route those ops through here with `None`.
         stream.set_read_timeout(read_timeout).ok();
@@ -416,6 +432,8 @@ impl BridgeClient {
     }
 
     /// Send a control command with a short timeout and no request ID.
+    /// Does not enter the 60s connect retry loop so timeout recovery fails fast
+    /// if the bridge has died.
     fn control(&self, command: &str, args: serde_json::Value) -> Result<serde_json::Value> {
         let request = BridgeRequest {
             command: command.to_string(),
@@ -423,15 +441,21 @@ impl BridgeClient {
             request_id: None,
             expect_program: None,
         };
-        self.send_request(&request, Some(CONTROL_TIMEOUT))
+        self.send_request_with_connect(&request, Some(CONTROL_TIMEOUT), false)
     }
 
     /// Check if bridge is responding.
     ///
-    /// Uses a short read timeout so readiness polling stays snappy (a missing
-    /// or unbound socket fails fast rather than blocking).
+    /// Uses a single short connect and read timeout (no 60s connect retry loop)
+    /// so readiness polling and `status`/`ping` fail fast on an unbound socket.
     pub fn ping(&self) -> Result<bool> {
-        match self.send_command_with_timeout("ping", None, Some(Duration::from_secs(5))) {
+        let request = BridgeRequest {
+            command: "ping".to_string(),
+            args: None,
+            request_id: None,
+            expect_program: None,
+        };
+        match self.send_request_with_connect(&request, Some(Duration::from_secs(5)), false) {
             Ok(_) => Ok(true),
             Err(_) => Ok(false),
         }
@@ -935,5 +959,24 @@ mod tests {
                 "{kind:?} should not be retryable"
             );
         }
+    }
+
+    #[test]
+    fn ping_fails_fast_on_unbound_port() {
+        // Bind and immediately release an ephemeral port so nothing listens on it.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind ephemeral port");
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+
+        let started = std::time::Instant::now();
+        let ok = super::BridgeClient::new(port)
+            .ping()
+            .expect("ping returns Ok(false) on refusal");
+        assert!(!ok, "ping must report false on an unbound port");
+        assert!(
+            started.elapsed() < Duration::from_secs(2),
+            "ping stalled for {:?} instead of failing fast",
+            started.elapsed()
+        );
     }
 }

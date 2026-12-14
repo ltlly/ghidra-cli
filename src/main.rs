@@ -762,11 +762,21 @@ fn emit_output(output: &str, format: OutputFormat) -> anyhow::Result<()> {
         }
         return Ok(());
     }
+    let _ = write_stdout_line(output)?;
+    Ok(())
+}
+
+/// Write a line to stdout and flush, returning `Ok(false)` on `BrokenPipe` so
+/// pipelines where downstream exits early (e.g. `| head`, `| grep -q`, `| jq`)
+/// terminate cleanly without panicking or emitting spurious broken-pipe errors.
+fn write_stdout_line(line: &str) -> anyhow::Result<bool> {
     use std::io::Write;
     let mut stdout = std::io::stdout().lock();
-    writeln!(stdout, "{}", output)
-        .and_then(|_| stdout.flush())
-        .map_err(|e| anyhow::anyhow!("Failed to write output: {e}"))
+    match writeln!(stdout, "{}", line).and_then(|_| stdout.flush()) {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => Ok(false),
+        Err(e) => Err(anyhow::anyhow!("Failed to write output: {e}")),
+    }
 }
 
 fn is_unknown_command_error(err: &anyhow::Error) -> bool {
@@ -1496,7 +1506,8 @@ fn handle_bridge_command(cli: Cli) -> anyhow::Result<()> {
     let global_project = cli.project.clone();
     let global_program = cli.program.clone();
     let projects_dir = cli.projects_dir.clone();
-    let json_output = cli.json || cli.pretty || !std::io::stdout().is_terminal();
+    let explicit_json = cli.json || cli.pretty;
+    let json_output = explicit_json || !std::io::stdout().is_terminal();
     match cli.command {
         Commands::Start { project, program } => handle_bridge_start(
             project.or(global_project),
@@ -1511,10 +1522,18 @@ fn handle_bridge_command(cli: Cli) -> anyhow::Result<()> {
             std::thread::sleep(std::time::Duration::from_secs(1));
             handle_bridge_start(proj, prog, &projects_dir)
         }
-        Commands::Status { project } => {
-            handle_bridge_status(project.or(global_project), &projects_dir)
-        }
-        Commands::Ping { project } => handle_bridge_ping(project.or(global_project), &projects_dir),
+        Commands::Status { project } => handle_bridge_status(
+            project.or(global_project),
+            &projects_dir,
+            explicit_json,
+            cli.pretty,
+        ),
+        Commands::Ping { project } => handle_bridge_ping(
+            project.or(global_project),
+            &projects_dir,
+            explicit_json,
+            cli.pretty,
+        ),
         Commands::Jobs { job_id, project } => handle_bridge_jobs(
             project.or(global_project),
             &projects_dir,
@@ -1554,10 +1573,10 @@ fn handle_bridge_start(
 
     // Check if bridge is already running
     if bridge::is_bridge_running(&project_path).is_some() {
-        println!(
+        let _ = write_stdout_line(&format!(
             "Bridge is already running for project: {}",
             project_path.display()
-        );
+        ))?;
         return Ok(());
     }
 
@@ -1570,11 +1589,14 @@ fn handle_bridge_start(
         BridgeStartMode::Project
     };
 
-    println!("Starting bridge for project: {}", project_path.display());
+    let _ = write_stdout_line(&format!(
+        "Starting bridge for project: {}",
+        project_path.display()
+    ))?;
 
     let port = bridge::ensure_bridge_running(&project_path, &ghidra_install_dir, mode)?;
 
-    println!("Bridge started on port {}", port);
+    let _ = write_stdout_line(&format!("Bridge started on port {}", port))?;
     Ok(())
 }
 
@@ -1587,11 +1609,14 @@ fn handle_bridge_stop(
     let project_path = resolve_project_path(&project, &config)?;
 
     if bridge::is_bridge_running(&project_path).is_some() {
-        println!("Stopping bridge...");
+        let _ = write_stdout_line("Stopping bridge...")?;
         bridge::stop_bridge(&project_path)?;
-        println!("Bridge stopped");
+        let _ = write_stdout_line("Bridge stopped")?;
     } else {
-        println!("No bridge running for project: {}", project_path.display());
+        let _ = write_stdout_line(&format!(
+            "No bridge running for project: {}",
+            project_path.display()
+        ))?;
     }
 
     Ok(())
@@ -1601,31 +1626,61 @@ fn handle_bridge_stop(
 fn handle_bridge_status(
     project: Option<String>,
     projects_dir: &Option<PathBuf>,
+    json_output: bool,
+    pretty: bool,
 ) -> anyhow::Result<()> {
     let config = load_config(projects_dir)?;
     let project_path = resolve_project_path(&project, &config)?;
 
     match bridge::bridge_status(&project_path)? {
         BridgeStatus::Running { port, pid } => {
-            println!("Bridge is running:");
-            println!("  PID: {}", pid);
-            println!("  Port: {}", port);
-            println!("  Project: {}", project_path.display());
-
             // Try to get extended info from the bridge
             let client = BridgeClient::new(port);
-            if let Ok(info) = client.bridge_info() {
+            let info = client.bridge_info().ok();
+
+            if json_output {
+                let mut payload = serde_json::Map::new();
+                payload.insert("status".to_string(), serde_json::json!("running"));
+                payload.insert("pid".to_string(), serde_json::json!(pid));
+                payload.insert("port".to_string(), serde_json::json!(port));
+                payload.insert(
+                    "project".to_string(),
+                    serde_json::json!(project_path.display().to_string()),
+                );
+                if let Some(serde_json::Value::Object(map)) = info {
+                    for (k, v) in map {
+                        payload.entry(k).or_insert(v);
+                    }
+                }
+                let val = serde_json::Value::Object(payload);
+                let out = if pretty {
+                    serde_json::to_string_pretty(&val)?
+                } else {
+                    serde_json::to_string(&val)?
+                };
+                let _ = write_stdout_line(&out)?;
+                return Ok(());
+            }
+
+            let mut lines = vec![
+                "Bridge is running:".to_string(),
+                format!("  PID: {}", pid),
+                format!("  Port: {}", port),
+                format!("  Project: {}", project_path.display()),
+            ];
+
+            if let Some(info) = info {
                 if let Some(prog) = info.get("current_program").and_then(|v| v.as_str()) {
-                    println!("  Current program: {}", prog);
+                    lines.push(format!("  Current program: {}", prog));
                 }
                 if let Some(count) = info.get("program_count").and_then(|v| v.as_u64()) {
-                    println!("  Programs: {}", count);
+                    lines.push(format!("  Programs: {}", count));
                 }
                 if let Some(state) = info.get("bridge_state").and_then(|v| v.as_str()) {
-                    println!("  State: {}", state);
+                    lines.push(format!("  State: {}", state));
                 }
                 if let Some(depth) = info.get("queue_depth").and_then(|v| v.as_u64()) {
-                    println!("  Queue depth: {}", depth);
+                    lines.push(format!("  Queue depth: {}", depth));
                 }
                 if let Some(job) = info.get("active_job").filter(|v| !v.is_null()) {
                     let id = job.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
@@ -1638,18 +1693,35 @@ fn handle_bridge_status(
                         .and_then(|v| v.as_str())
                         .unwrap_or("unknown");
                     let elapsed = job.get("elapsed_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-                    println!(
+                    lines.push(format!(
                         "  Active job: {} {} ({}, {:.1}s)",
                         id,
                         command,
                         state,
                         elapsed as f64 / 1000.0
-                    );
+                    ));
                 }
             }
+            let _ = write_stdout_line(&lines.join("\n"))?;
         }
         BridgeStatus::Stopped => {
-            println!("No bridge running for project: {}", project_path.display());
+            if json_output {
+                let val = serde_json::json!({
+                    "status": "stopped",
+                    "project": project_path.display().to_string(),
+                });
+                let out = if pretty {
+                    serde_json::to_string_pretty(&val)?
+                } else {
+                    serde_json::to_string(&val)?
+                };
+                let _ = write_stdout_line(&out)?;
+                return Ok(());
+            }
+            let _ = write_stdout_line(&format!(
+                "No bridge running for project: {}",
+                project_path.display()
+            ))?;
         }
     }
 
@@ -1660,19 +1732,48 @@ fn handle_bridge_status(
 fn handle_bridge_ping(
     project: Option<String>,
     projects_dir: &Option<PathBuf>,
+    json_output: bool,
+    pretty: bool,
 ) -> anyhow::Result<()> {
     let config = load_config(projects_dir)?;
     let project_path = resolve_project_path(&project, &config)?;
 
     if let Some(port) = bridge::is_bridge_running(&project_path) {
         let client = BridgeClient::new(port);
-        if client.ping()? {
-            println!("Bridge is responsive");
+        let responsive = client.ping()?;
+        if json_output {
+            let val = serde_json::json!({
+                "status": if responsive { "responsive" } else { "unresponsive" },
+                "port": port,
+                "project": project_path.display().to_string(),
+            });
+            let out = if pretty {
+                serde_json::to_string_pretty(&val)?
+            } else {
+                serde_json::to_string(&val)?
+            };
+            let _ = write_stdout_line(&out)?;
+        } else if responsive {
+            let _ = write_stdout_line("Bridge is responsive")?;
         } else {
-            println!("Bridge is not responding");
+            let _ = write_stdout_line("Bridge is not responding")?;
         }
+    } else if json_output {
+        let val = serde_json::json!({
+            "status": "stopped",
+            "project": project_path.display().to_string(),
+        });
+        let out = if pretty {
+            serde_json::to_string_pretty(&val)?
+        } else {
+            serde_json::to_string(&val)?
+        };
+        let _ = write_stdout_line(&out)?;
     } else {
-        println!("No bridge running for project: {}", project_path.display());
+        let _ = write_stdout_line(&format!(
+            "No bridge running for project: {}",
+            project_path.display()
+        ))?;
     }
 
     Ok(())
@@ -1697,13 +1798,13 @@ fn handle_bridge_jobs(
         client.status()?
     };
     if pretty {
-        println!("{}", serde_json::to_string_pretty(&jobs)?);
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&jobs)?)?;
     } else if json_output {
-        println!("{}", serde_json::to_string(&jobs)?);
+        let _ = write_stdout_line(&serde_json::to_string(&jobs)?)?;
     } else if let Some(job) = jobs.get("job") {
-        print_bridge_job("Job", job);
+        let _ = write_stdout_line(&format_bridge_job("Job", job))?;
     } else if jobs.get("found").and_then(|v| v.as_bool()) == Some(false) {
-        println!("Job {} was not found", job_id.unwrap_or_default());
+        let _ = write_stdout_line(&format!("Job {} was not found", job_id.unwrap_or_default()))?;
     } else {
         let state = jobs
             .get("bridge_state")
@@ -1728,37 +1829,38 @@ fn handle_bridge_jobs(
         if let Some(n) = jobs.get("abandoned_jobs_total").and_then(|v| v.as_u64()) {
             header.push_str(&format!(", {n} abandoned"));
         }
-        println!("{header}");
+        let mut lines = vec![header];
 
         // Protocol-3 bridges list every active job; older ones have one.
         match jobs.get("active_jobs").and_then(|v| v.as_array()) {
             Some(active) if !active.is_empty() => {
                 for job in active {
-                    print_bridge_job("Active", job);
+                    lines.push(format_bridge_job("Active", job));
                 }
             }
-            Some(_) => println!("Active: none"),
+            Some(_) => lines.push("Active: none".to_string()),
             None => match jobs.get("active_job").filter(|v| !v.is_null()) {
-                Some(job) => print_bridge_job("Active", job),
-                None => println!("Active: none"),
+                Some(job) => lines.push(format_bridge_job("Active", job)),
+                None => lines.push("Active: none".to_string()),
             },
         }
 
         if let Some(queued) = jobs.get("queued_jobs").and_then(|v| v.as_array()) {
             for job in queued {
-                print_bridge_job("Queued", job);
+                lines.push(format_bridge_job("Queued", job));
             }
         }
         if let Some(recent) = jobs.get("recent_jobs").and_then(|v| v.as_array()) {
             for job in recent {
-                print_bridge_job("Recent", job);
+                lines.push(format_bridge_job("Recent", job));
             }
         }
+        let _ = write_stdout_line(&lines.join("\n"))?;
     }
     Ok(())
 }
 
-fn print_bridge_job(label: &str, job: &serde_json::Value) {
+fn format_bridge_job(label: &str, job: &serde_json::Value) -> String {
     let id = job.get("id").and_then(|v| v.as_u64()).unwrap_or(0);
     let command = job
         .get("command")
@@ -1797,7 +1899,7 @@ fn print_bridge_job(label: &str, job: &serde_json::Value) {
         details.push_str(": ");
         details.push_str(error);
     }
-    println!("{details}");
+    details
 }
 
 fn handle_bridge_cancel(
@@ -1814,9 +1916,9 @@ fn handle_bridge_cancel(
     })?;
     let result = BridgeClient::new(port).cancel_job(job_id)?;
     if pretty {
-        println!("{}", serde_json::to_string_pretty(&result)?);
+        let _ = write_stdout_line(&serde_json::to_string_pretty(&result)?)?;
     } else if json_output {
-        println!("{}", serde_json::to_string(&result)?);
+        let _ = write_stdout_line(&serde_json::to_string(&result)?)?;
     } else {
         let id = result
             .get("job_id")
@@ -1830,7 +1932,7 @@ fn handle_bridge_cancel(
             .get("message")
             .and_then(|v| v.as_str())
             .unwrap_or("Cancellation request handled");
-        println!("Job {id}: {state} - {message}");
+        let _ = write_stdout_line(&format!("Job {id}: {state} - {message}"))?;
     }
     Ok(())
 }
