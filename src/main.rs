@@ -22,7 +22,30 @@ use tracing_subscriber::layer::SubscriberExt;
 use tracing_subscriber::util::SubscriberInitExt;
 use tracing_subscriber::Layer;
 
+// Windows can pass the original pipe handles to analyzeHeadless.bat even
+// when Command redirects all three streams. The persistent JVM would then
+// keep the caller waiting for EOF after this CLI exits. Change only the
+// CLI's own handles, before any threads or subprocesses are started.
+#[cfg(windows)]
+fn isolate_stdio() {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{SetHandleInformation, HANDLE_FLAG_INHERIT};
+
+    for handle in [
+        std::io::stdin().as_raw_handle(),
+        std::io::stdout().as_raw_handle(),
+        std::io::stderr().as_raw_handle(),
+    ] {
+        // SAFETY: borrowed process handles, never closed here. An absent
+        // standard stream has no handle to leak and the call simply fails.
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) };
+    }
+}
+
 fn main() {
+    #[cfg(windows)]
+    isolate_stdio();
+
     if std::env::args_os().len() == 1
         || (std::env::args_os().len() == 2 && std::env::args_os().nth(1).is_some_and(|a| a == "-h"))
     {
@@ -2663,6 +2686,41 @@ fn resolve_project_path(project: &Option<String>, config: &Config) -> anyhow::Re
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn stdio_pipes_are_not_inherited_by_the_bridge() {
+        use std::os::windows::io::AsRawHandle;
+        use std::process::{Command, Stdio};
+        use windows_sys::Win32::Foundation::{GetHandleInformation, HANDLE_FLAG_INHERIT};
+
+        // Exercise real redirected handles without modifying the test runner.
+        if std::env::var_os("GHIDRA_TEST_STDIO_CHILD").is_none() {
+            let result = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "tests::stdio_pipes_are_not_inherited_by_the_bridge",
+                ])
+                .env("GHIDRA_TEST_STDIO_CHILD", "1")
+                .stdin(Stdio::piped())
+                .output()
+                .unwrap();
+            assert!(result.status.success(), "{result:?}");
+            return;
+        }
+
+        isolate_stdio();
+        for handle in [
+            std::io::stdin().as_raw_handle(),
+            std::io::stdout().as_raw_handle(),
+            std::io::stderr().as_raw_handle(),
+        ] {
+            let mut flags = 0;
+            // SAFETY: the process owns the handle and flags is writable.
+            assert_ne!(unsafe { GetHandleInformation(handle, &mut flags) }, 0);
+            assert_eq!(flags & HANDLE_FLAG_INHERIT, 0);
+        }
+    }
 
     #[test]
     fn default_program_only_applies_to_default_project() {

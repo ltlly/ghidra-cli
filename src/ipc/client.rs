@@ -323,7 +323,14 @@ impl BridgeClient {
         let mut stream = if retry_connect {
             connect_with_retry(&addr)?
         } else {
-            let timeout = read_timeout.unwrap_or(CONTROL_TIMEOUT);
+            // Windows retries refused loopback connections for about two
+            // seconds. Bound readiness probes separately from the time a
+            // connected bridge gets to answer while it is busy.
+            let timeout = if cfg!(windows) && command == "ping" {
+                Duration::from_secs(1)
+            } else {
+                read_timeout.unwrap_or(CONTROL_TIMEOUT)
+            };
             TcpStream::connect_timeout(&addr, timeout).map_err(|e| {
                 anyhow::anyhow!("Failed to connect to bridge on port {}: {}", addr.port(), e)
             })?
