@@ -3973,7 +3973,7 @@ public class GhidraCliBridge extends GhidraScript {
             DataTypeManager dtm = currentProgram.getDataTypeManager();
             int txId = currentProgram.startTransaction("Delete type");
             try {
-                boolean removed = dtm.remove(dataType, jobMonitor());
+                boolean removed = removeDataType(dtm, dataType, jobMonitor());
                 currentProgram.endTransaction(txId, true);
                 if (!removed) {
                     return errorResult("Failed to remove type: " + typeName + " (may be in use or built-in)");
@@ -3990,6 +3990,29 @@ public class GhidraCliBridge extends GhidraScript {
             return result;
         } catch (Exception e) {
             return errorResult("Failed to delete type: " + e.getMessage());
+        }
+    }
+
+    /**
+     * Remove a single data type across Ghidra versions: Ghidra 12.2+ replaced
+     * {@code remove(DataType, TaskMonitor)} with {@code remove(DataType)}.
+     */
+    private boolean removeDataType(DataTypeManager dtm, DataType dataType, TaskMonitor mon) throws Exception {
+        try {
+            try {
+                java.lang.reflect.Method singleArg =
+                    DataTypeManager.class.getMethod("remove", DataType.class);
+                return Boolean.TRUE.equals(singleArg.invoke(dtm, dataType));
+            } catch (NoSuchMethodException ignored) {
+                java.lang.reflect.Method twoArg =
+                    DataTypeManager.class.getMethod("remove", DataType.class, TaskMonitor.class);
+                return Boolean.TRUE.equals(twoArg.invoke(dtm, dataType, mon));
+            }
+        } catch (java.lang.reflect.InvocationTargetException e) {
+            Throwable cause = e.getCause();
+            if (cause instanceof Exception) throw (Exception) cause;
+            if (cause instanceof Error) throw (Error) cause;
+            throw e;
         }
     }
 
